@@ -1,3 +1,5 @@
+import {syncPurchaseExpenses} from './purchasing.mjs';
+import {validatePurchaseLedger,mergePurchaseLedger} from './purchase-ledger.mjs';
 export const STORAGE_KEY = 'windmoon-operations-demo-v1';
 // This module is shared with the Worker. Resolve browser paths only in a browser.
 export const STAFF_URL='#staff';
@@ -57,8 +59,8 @@ export const SALE_CHANNELS=[
  {id:'infoCard',group:'인포 매출',name:'단말기 매출',method:'card',saleLocation:'info'},
  {id:'infoBank',group:'인포 매출',name:'계좌이체 매출',method:'bank',saleLocation:'info'}
 ];
-export const CATEGORIES = {sale:['보틀·세트','칵테일·샷','입장료','인포 매출','기타 매출'],expense:['주류 매입','임대료','공과금','소모품','광고·홍보','식비·복리후생','기타 지출'],funding:['대표자 입금','차입금','기타 입금'],refund:['매출 환불'],transfer:['자금 이동']};
-export function expenseCategoryOptions(state){const rows=Array.isArray(state?.expenseCategories)?state.expenseCategories:[...CATEGORIES.expense,...(state?.customCategories||[]),...(state?.entries||[]).filter(e=>e.type==='expense').map(e=>e.category)];return [...new Set(rows.map(c=>String(c||'').trim()).filter(Boolean))];}
+export const CATEGORIES = {sale:['보틀·세트','칵테일·샷','입장료','인포 매출','기타 매출'],expense:['주류 매입','음료 매입','임대료','공과금','소모품','광고·홍보','식비·복리후생','기타 지출'],funding:['대표자 입금','차입금','기타 입금'],refund:['매출 환불'],transfer:['자금 이동']};
+export function expenseCategoryOptions(state){const rows=Array.isArray(state?.expenseCategories)?state.expenseCategories:[...CATEGORIES.expense,...(state?.customCategories||[]),...(state?.entries||[]).filter(e=>e.type==='expense').map(e=>e.category)];return [...new Set([...rows,...(state?.entries||[]).filter(e=>e.purchaseOrderId).map(e=>e.category)].map(c=>String(c||'').trim()).filter(Boolean))];}
 export const TYPE_NAMES = {sale:'매출',expense:'지출',funding:'기타 입금',transfer:'자금 이동',refund:'매출 환불'};
 export function localDate(now=new Date()){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);}
 export function shiftDate(date,delta){const d=new Date(date+'T12:00:00Z');d.setUTCDate(d.getUTCDate()+delta);return d.toISOString().slice(0,10);}
@@ -293,6 +295,7 @@ export function validateWorkspace(input,previous=null){
  if(!input||input.version!==1||!Array.isArray(input.entries)||input.entries.length>20000)throw Error('장부 형식을 확인해 주세요.');
  if(previous?.salesChannelsVersion===2&&input.salesChannelsVersion!==2)throw Error('매출 입력 항목이 변경되었습니다. 새로고침 후 다시 저장해 주세요.');
  const clone=migrateSalesChannels(JSON.parse(JSON.stringify(input)));
+ syncPurchaseExpenses(clone,previous);
  const accounts=accountDefinitions(clone),methods=paymentMethodDefinitions(clone);
  if(!Array.isArray(accounts)||accounts.length<2||accounts.length>40||accounts.some(a=>!a||typeof a.id!=='string'||!/^(cash|bank|ac-[\w-]{6,80})$/.test(a.id)||typeof a.name!=='string'||!a.name.trim()||a.name.length>50||!['boolean','undefined'].includes(typeof a.active))||new Set(accounts.map(a=>a.id)).size!==accounts.length||!accounts.some(a=>a.id==='cash'&&a.active!==false)||!accounts.some(a=>a.id==='bank'&&a.active!==false))throw Error('입출금 위치 설정을 확인해 주세요.');
  if(!Array.isArray(methods)||methods.length>40||methods.some(m=>!m||typeof m.id!=='string'||!/^(card|cash|bank|other|repCard|personalCard|pm-[\w-]{6,80})$/.test(m.id)||typeof m.name!=='string'||!m.name.trim()||m.name.length>50||!['boolean','undefined'].includes(typeof m.active))||new Set(methods.map(m=>m.id)).size!==methods.length)throw Error('결제수단 설정을 확인해 주세요.');
@@ -338,6 +341,6 @@ export function validateWorkspace(input,previous=null){
  if(clone.vendors!==undefined&&!Array.isArray(clone.vendors))throw Error('고정 거래처 목록을 확인해 주세요.');
  const vendors=clone.vendors||[];
  if(vendors.length>100||vendors.some(v=>typeof v!=='string'||!v.trim()||v.trim().length>60))throw Error('고정 거래처는 이름당 60자 이내, 최대 100개까지 등록할 수 있습니다.');
- return {version:1,salesChannelsVersion:2,...(previous?.salesChannelsMigration?{salesChannelsMigration:previous.salesChannelsMigration}:{}),demoDate:typeof clone.demoDate==='string'?clone.demoDate:localDate(),openingDate:clone.openingDate||'1900-01-01',openingBalances:Object.fromEntries(accounts.map(a=>[a.id,clone.openingBalances[a.id]])),accounts:accounts.map(a=>({id:a.id,name:a.name.trim(),short:a.short||a.name.trim(),icon:a.icon||'bank',active:a.active!==false})),paymentMethods:methods.map(m=>({id:m.id,name:m.name.trim(),active:m.active!==false})),entries:clone.entries,payroll:[],closings,customCategories:[...new Set(categories.map(c=>c.trim()).filter(Boolean))],...(clone.expenseCategories!==undefined?{expenseCategories:[...new Set(clone.expenseCategories.map(c=>c.trim()).filter(Boolean))]}:{}),vendors:[...new Set(vendors.map(v=>v.trim()))],staffUrl:STAFF_URL};
+ return {version:1,salesChannelsVersion:2,...(previous?.salesChannelsMigration?{salesChannelsMigration:previous.salesChannelsMigration}:{}),demoDate:typeof clone.demoDate==='string'?clone.demoDate:localDate(),openingDate:clone.openingDate||'1900-01-01',openingBalances:Object.fromEntries(accounts.map(a=>[a.id,clone.openingBalances[a.id]])),accounts:accounts.map(a=>({id:a.id,name:a.name.trim(),short:a.short||a.name.trim(),icon:a.icon||'bank',active:a.active!==false})),paymentMethods:methods.map(m=>({id:m.id,name:m.name.trim(),active:m.active!==false})),entries:clone.entries,payroll:[],...(clone.purchasing?{purchasing:clone.purchasing}:{}),closings,customCategories:[...new Set(categories.map(c=>c.trim()).filter(Boolean))],...(clone.expenseCategories!==undefined?{expenseCategories:[...new Set(clone.expenseCategories.map(c=>c.trim()).filter(Boolean))]}:{}),vendors:[...new Set(vendors.map(v=>v.trim()))],...(clone.purchaseLedger?{purchaseLedger:previous?.purchaseLedger?mergePurchaseLedger(previous.purchaseLedger,clone.purchaseLedger):validatePurchaseLedger(clone.purchaseLedger)}:previous?.purchaseLedger?{purchaseLedger:validatePurchaseLedger(previous.purchaseLedger)}:{}),staffUrl:STAFF_URL};
 }
 
