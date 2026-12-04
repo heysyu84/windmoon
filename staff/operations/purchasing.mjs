@@ -23,6 +23,23 @@ export const emptyPurchasing = () => ({
 export const purchaseExpenseId = (id) => "purchase:" + id;
 export const lineUnits = (line) =>
   line.quantity * (line.unit === "each" ? 1 : line.packSize);
+export const stockUnitLabel = (product) =>
+  product?.stockUnit === "box" ? "박스" : "개";
+export function orderQuantityLabel(order, products) {
+  if (order.lines.some((line) => line.unit !== "each" && !line.packSize))
+    return "입수 확인 필요";
+  const totals = { each: 0, box: 0 };
+  for (const line of order.lines)
+    totals[
+      products.get(line.productId)?.stockUnit === "box" ? "box" : "each"
+    ] += lineUnits(line);
+  return [
+    totals.each ? totals.each.toLocaleString("ko-KR") + "개" : "",
+    totals.box ? totals.box.toLocaleString("ko-KR") + "박스" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 export const orderAmount = (order) =>
   order.lines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
 export function receiptStatus(order) {
@@ -90,11 +107,17 @@ export function validatePurchasing(input, previous = null) {
   };
   const products = input.products.map((product) => {
     unique(product.id);
+    const stockUnit =
+      product.stockUnit ??
+      previous?.products.find((row) => row.id === product.id)?.stockUnit ??
+      "each";
     if (
       !text(product.name, 200) ||
       !["liquor", "beverage", "supplies"].includes(product.kind ?? "liquor") ||
       !text(product.spec, 40, true) ||
       !integer(product.packSize, 0, 1000) ||
+      !["each", "box"].includes(stockUnit) ||
+      (stockUnit === "box" && product.packSize !== 1) ||
       !integer(product.minStock, 0, 1000000)
     )
       fail("품목명·규격·박스 입수·최소 재고를 확인해 주세요.");
@@ -102,6 +125,7 @@ export function validatePurchasing(input, previous = null) {
       id: product.id,
       name: product.name.trim(),
       kind: product.kind ?? "liquor",
+      stockUnit,
       spec: product.spec.trim(),
       packSize: product.packSize,
       minStock: product.minStock,
@@ -134,6 +158,12 @@ export function validatePurchasing(input, previous = null) {
         !integer(line.quantity * line.unitPrice)
       )
         fail("발주 수량·단가·입고 수량을 확인해 주세요.");
+      if (
+        products.find((product) => product.id === line.productId)?.stockUnit ===
+          "box" &&
+        (line.unit !== "box" || line.packSize !== 1)
+      )
+        fail("박스 기준 품목은 박스 수량과 박스 단가로 입력해 주세요.");
       return {
         id: line.id,
         productId: line.productId,
@@ -205,6 +235,23 @@ export function validatePurchasing(input, previous = null) {
   });
   const clean = { version: 1, products, orders, stockChanges, carryovers };
   if (previous) {
+    for (const product of products) {
+      const old = previous.products.find((row) => row.id === product.id);
+      if (!old || (old.stockUnit || "each") === product.stockUnit) continue;
+      if (
+        previous.stockChanges.some(
+          (change) => change.productId === product.id && change.delta !== 0,
+        ) ||
+        previous.orders.some((order) =>
+          order.lines.some(
+            (line) => line.productId === product.id && line.received > 0,
+          ),
+        )
+      )
+        fail(
+          "입고·사용 이력이 있는 품목의 재고 기준 단위는 바꿀 수 없습니다. 기존 수량을 먼저 확인해 주세요.",
+        );
+    }
     for (const row of previous.carryovers || [])
       if (
         JSON.stringify(carryovers.find((next) => next.id === row.id)) !==
