@@ -13,6 +13,15 @@ const text = (value, max, empty = false) =>
 const identifier = (value) =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
 
+export const roundStock = (value) =>
+  Math.round((value + Number.EPSILON) * 1000) / 1000;
+const stockNumber = (value) =>
+  typeof value === "number" &&
+  Number.isFinite(value) &&
+  Math.abs(value) <= 1000000000 &&
+  Math.abs(value * 1000 - Math.round(value * 1000)) < 0.0001;
+export const usageLabel = (value) =>
+  ({ sale: "판매", service: "서비스", loss: "폐기·파손" })[value] || "사용";
 export const emptyPurchasing = () => ({
   version: 1,
   products: [],
@@ -56,7 +65,15 @@ export function inventoryRows(purchasing) {
   const totals = new Map(
     purchasing.products.map((product) => [
       product.id,
-      { received: 0, quantity: 0, pending: 0, counted: false },
+      {
+        received: 0,
+        quantity: 0,
+        pending: 0,
+        counted: false,
+        provisional: false,
+        countDate: "",
+        countNote: "",
+      },
     ]),
   );
   for (const order of purchasing.orders) {
@@ -75,14 +92,116 @@ export function inventoryRows(purchasing) {
     const total = totals.get(change.productId);
     if (!total) continue;
     total.quantity += change.delta;
-    if (change.kind === "count") total.counted = true;
+    if (change.kind === "count") {
+      total.counted = true;
+      total.provisional = change.provisional === true;
+      total.countDate = change.date;
+      total.countNote = change.note;
+    }
   }
   return purchasing.products.map((product) => {
     const total = totals.get(product.id);
     return {
       ...product,
       ...total,
-      low: total.counted && total.quantity <= product.minStock,
+      quantity: roundStock(total.quantity),
+      low:
+        total.counted &&
+        !total.provisional &&
+        total.quantity <= product.minStock,
+    };
+  });
+}
+
+// Purchase history is a planning estimate. It never creates an order or expense.
+export function stockSuggestions(purchasing, ledger) {
+  const policy = purchasing.policy || {
+    weeks: 8,
+    target: 2,
+    trigger: 1,
+    daysPerWeek: 2,
+  };
+  return inventoryRows(purchasing).map((product) => {
+    const kind = product.kind || "liquor";
+    const orders = purchasing.orders.filter(
+      (order) =>
+        order.status !== "cancelled" && (order.kind || "liquor") === kind,
+    );
+    const end = [
+      kind === "liquor" ? ledger?.days?.at(-1)?.date : "",
+      ...orders.map((order) => order.date),
+    ]
+      .filter(Boolean)
+      .sort()
+      .at(-1);
+    const start = end
+      ? new Date(
+          Date.parse(end + "T00:00:00Z") - (policy.weeks * 7 - 1) * 86400000,
+        )
+          .toISOString()
+          .slice(0, 10)
+      : "";
+    const newLines = orders
+      .filter((order) => order.date >= start)
+      .flatMap((order) => order.lines)
+      .filter((line) => line.productId === product.id);
+    const planning = product.planning || {
+      unit: "each",
+      step: 1,
+      confirmed: false,
+      active: true,
+      target: null,
+      rate: null,
+    };
+    const items = (ledger?.days || [])
+      .filter((day) => day.date >= start)
+      .flatMap((day) => day.items)
+      .filter(
+        (item) =>
+          item.name === product.name &&
+          (item.spec === product.spec || item.spec + "ml" === product.spec),
+      );
+    const unknownPacks =
+      items.some((item) => item.box && !product.packSize) ||
+      newLines.some((line) => line.unit !== "each" && !line.packSize);
+    const weekly =
+      planning.rate ??
+      (unknownPacks
+        ? null
+        : Math.max(
+            0,
+            (items.reduce(
+              (sum, item) => sum + item.ea + item.box * product.packSize,
+              0,
+            ) +
+              newLines.reduce((sum, line) => sum + lineUnits(line), 0)) /
+              policy.weeks,
+          ));
+    const trigger = Math.max(
+      product.minStock,
+      Math.ceil((weekly || 0) * policy.trigger),
+    );
+    const target =
+      planning.target ??
+      Math.max(trigger, Math.ceil((weekly || 0) * policy.target));
+    const step =
+      planning.step * (planning.unit === "box" ? product.packSize : 1);
+    const effective = product.quantity + product.pending;
+    const suggestion =
+      !product.counted || product.provisional || unknownPacks || !step
+        ? null
+        : !planning.active || effective > trigger
+          ? 0
+          : Math.max(0, Math.ceil((target - effective) / step) * step);
+    return {
+      ...product,
+      weekly,
+      trigger,
+      target,
+      suggestion,
+      planningConfirmed: planning.confirmed,
+      planningAsOf: end || "",
+      low: product.counted && !product.provisional && effective <= trigger,
     };
   });
 }
@@ -121,7 +240,34 @@ export function validatePurchasing(input, previous = null) {
       !integer(product.minStock, 0, 1000000)
     )
       fail("품목명·규격·박스 입수·최소 재고를 확인해 주세요.");
+    const planning =
+      product.planning ??
+      previous?.products.find((row) => row.id === product.id)?.planning;
+    if (
+      planning &&
+      (!["each", "box"].includes(planning.unit) ||
+        !integer(planning.step, 1, 1000) ||
+        (planning.confirmed && planning.unit === "box" && !product.packSize) ||
+        typeof planning.confirmed !== "boolean" ||
+        typeof planning.active !== "boolean" ||
+        ![planning.target, planning.rate].every(
+          (value) => value === null || (stockNumber(value) && value >= 0),
+        ))
+    )
+      fail("발주 단위와 수요 설정을 확인해 주세요.");
     return {
+      ...(planning
+        ? {
+            planning: {
+              unit: planning.unit,
+              step: planning.step,
+              confirmed: planning.confirmed,
+              active: planning.active,
+              target: planning.target,
+              rate: planning.rate,
+            },
+          }
+        : {}),
       id: product.id,
       name: product.name.trim(),
       kind: product.kind ?? "liquor",
@@ -146,6 +292,14 @@ export function validatePurchasing(input, previous = null) {
       order.lines.length > 150
     )
       fail("발주일·거래처·품목을 확인해 주세요.");
+    const tradingAccount = (input.openingSource ?? previous?.openingSource)
+      ?.tradingAccount;
+    if (
+      tradingAccount &&
+      order.supplier.trim() === tradingAccount.supplier &&
+      order.date < tradingAccount.startDate
+    )
+      fail("신규 거래계정 시작일 이전 내역은 이전 원장·보류로 보관해 주세요.");
     const lines = order.lines.map((line) => {
       unique(line.id);
       if (
@@ -191,12 +345,25 @@ export function validatePurchasing(input, previous = null) {
     return clean;
   });
   const stockChanges = input.stockChanges.map((change) => {
+    const oldChange = previous?.stockChanges.find(
+      (row) => row.id === change.id,
+    );
+    const provisional = change.provisional ?? oldChange?.provisional;
+    const reason = change.reason ?? oldChange?.reason;
     unique(change.id);
     if (
       !productIds.has(change.productId) ||
       !validDate(change.date) ||
       !["count", "use"].includes(change.kind) ||
-      !integer(change.delta, -1000000000, 1000000000) ||
+      !stockNumber(change.delta) ||
+      (products.find((product) => product.id === change.productId)
+        ?.stockUnit === "box" &&
+        !Number.isInteger(change.delta)) ||
+      (provisional !== undefined &&
+        (typeof provisional !== "boolean" || change.kind !== "count")) ||
+      (reason !== undefined &&
+        (change.kind !== "use" ||
+          !["sale", "service", "loss"].includes(reason))) ||
       !text(change.note, 200, true) ||
       (change.kind === "use" && change.delta >= 0)
     )
@@ -208,6 +375,8 @@ export function validatePurchasing(input, previous = null) {
       kind: change.kind,
       delta: change.delta,
       note: change.note,
+      ...(provisional === true ? { provisional: true } : {}),
+      ...(reason ? { reason } : {}),
     };
   });
   const held =
@@ -233,7 +402,73 @@ export function validatePurchasing(input, previous = null) {
       note: row.note,
     };
   });
-  const clean = { version: 1, products, orders, stockChanges, carryovers };
+  const policy = input.policy ?? previous?.policy;
+  if (
+    policy &&
+    (!integer(policy.weeks, 2, 26) ||
+      !Number.isFinite(policy.target) ||
+      policy.target < 0.5 ||
+      policy.target > 12 ||
+      !Number.isFinite(policy.trigger) ||
+      policy.trigger < 0 ||
+      policy.trigger > policy.target ||
+      !integer(policy.daysPerWeek, 1, 7))
+  )
+    fail("발주 정책을 확인해 주세요.");
+  const openingSource = input.openingSource ?? previous?.openingSource;
+  if (openingSource) {
+    if (
+      !identifier(openingSource.id) ||
+      !text(openingSource.fileName, 200) ||
+      !/^[a-f0-9]{64}$/.test(openingSource.sha256) ||
+      !validDate(openingSource.date) ||
+      (openingSource.tradingAccount &&
+        (!text(openingSource.tradingAccount.supplier, 60) ||
+          !validDate(openingSource.tradingAccount.startDate))) ||
+      !Array.isArray(openingSource.counts) ||
+      openingSource.counts.length > 2000
+    )
+      fail("초기 실사 원본을 확인해 주세요.");
+    const seen = new Set();
+    for (const row of openingSource.counts) {
+      if (
+        !productIds.has(row.productId) ||
+        seen.has(row.productId) ||
+        !text(row.raw, 200) ||
+        !text(row.note, 300, true) ||
+        !(row.loose === null || (stockNumber(row.loose) && row.loose >= 0)) ||
+        !integer(row.boxes, 0, 1000000) ||
+        !(row.pack === null || integer(row.pack, 1, 1000))
+      )
+        fail("초기 실사 수량과 원문을 확인해 주세요.");
+      seen.add(row.productId);
+    }
+    if (
+      previous?.openingSource &&
+      JSON.stringify(openingSource) !== JSON.stringify(previous.openingSource)
+    )
+      fail(
+        "이관한 실사 원본은 보관 대상입니다. 재고 실사로 현재 수량을 조정해 주세요.",
+      );
+  }
+  const clean = {
+    version: 1,
+    products,
+    orders,
+    stockChanges,
+    carryovers,
+    ...(policy
+      ? {
+          policy: {
+            weeks: policy.weeks,
+            target: policy.target,
+            trigger: policy.trigger,
+            daysPerWeek: policy.daysPerWeek,
+          },
+        }
+      : {}),
+    ...(openingSource ? { openingSource } : {}),
+  };
   if (previous) {
     for (const product of products) {
       const old = previous.products.find((row) => row.id === product.id);
